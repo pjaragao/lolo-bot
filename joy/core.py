@@ -13,6 +13,7 @@ import esporte
 import gmail
 import google
 import group_history
+import gws_mcp
 import lembretes
 import link
 import links
@@ -43,6 +44,16 @@ def _bool(v: Any):
 def _linha_rascunho(d: Dict[str, Any]) -> str:
     return (f"Rascunho {d['id']} — Para: {d['para']}" + (f" · Cc: {d['cc']}" if d["cc"] else "") + f" · Assunto: {d['assunto']} · "
             + (f"📎 Anexos: {', '.join(d['anexos'])}" if d["anexos"] else "Sem anexo"))
+
+
+def _lista(v: Any) -> list:
+    """Lista de strings a partir do que o modelo mandar: lista, ou texto separado por vírgula/ponto e vírgula/espaço."""
+    if not v:
+        return []
+    if isinstance(v, str):
+        import re
+        return [x for x in re.split(r"[,;\s]+", v) if x]
+    return [str(x).strip() for x in v if str(x).strip()]
 
 
 def _data(s: Any, padrao: datetime.date) -> datetime.date:
@@ -95,6 +106,7 @@ def _rel(v: Any) -> Any:
 def run_query(consulta: str, args: Dict[str, Any]) -> str:
     c = (consulta or "").lower().strip()
     args = dict(args)
+    gws_mcp.INTERATIVO = True   # pedido do Paulo agora: Google pelo MCP (com aprovação no WhatsApp); o cron segue na REST
     for k in ("data", "inicio", "fim", "ate"):
         if k in args and not (c.startswith("esporte_") and str(args[k]).lower() in ("aovivo", "ao vivo", "agora")):
             args[k] = _rel(args[k])
@@ -112,9 +124,7 @@ def run_query(consulta: str, args: Dict[str, Any]) -> str:
             ag_arg = str(args.get("agenda") or args.get("categoria") or "").strip() or None
             cor_arg = str(args.get("cor") or "").strip() or None
             cat = classificar_agenda(titulo, desc, ag_arg)
-            conv = list(args.get("convidados") or [])
-            if isinstance(conv, str):
-                conv = [x.strip() for x in conv.split(",") if x.strip()]
+            conv = _lista(args.get("convidados"))
             flag_luisa = _bool(args.get("com_luisa"))
             luisa = envolve_luisa(titulo, desc, flag_luisa, categoria=cat)
             if luisa and LUISA_EMAIL not in [x.lower() for x in conv]:
@@ -224,7 +234,7 @@ def run_query(consulta: str, args: Dict[str, Any]) -> str:
                     t = google.mover_tarefa(str(v) if tipo == "id" else "", str(v) if tipo == "busca" else "",
                                             str(args.get("lista_destino") or ""), str(args.get("lista") or "") or None)
                     out.append(f"ℹ️ *{t['titulo']}* já estava em *{t['lista']}*" if t["ja_estava"]
-                               else f"📦 *{t['titulo']}* → *{t['lista']}*")
+                               else f"📦 *{t['titulo']}* → *{t['lista']}*" + (f" (⏳ {t['aviso']})" if t.get("aviso") else ""))
                 except RuntimeError as exc:
                     out.append(f"⚠️ {v}: {exc}")
             return "\n".join(out)
@@ -494,8 +504,11 @@ def run_query(consulta: str, args: Dict[str, Any]) -> str:
             return agenda.fim_do_dia()
 
         if c == "google_status":
-            return ("Google conectado (Calendar + Tasks)." if google.conectado() else
-                    "Google ainda não conectado. " + google.sincronizar())
+            if not google.conectado():
+                return "Google ainda não conectado. " + google.sincronizar()
+            return "Google conectado. Caminho de cada serviço (MCP do Google Workspace ou API REST):\n" + gws_mcp.status()
+        if c == "google_aprovacoes":
+            return gws_mcp.pendentes()
         if c == "google_sincronizar":
             return google.sincronizar()
 
@@ -581,11 +594,16 @@ def run_query(consulta: str, args: Dict[str, Any]) -> str:
                     "cnpj_consultar · planilha_criar/ler/adicionar · maps_buscar/rota · youtube_buscar · "
                     "documento_ler/listar/salvar · voo_status/monitorar/monitor_listar/monitor_cancelar · imagem_gerar · "
                     "link_analisar/sistemas_contexto/sistemas_doc/ideia_salvar/ideias_listar · "
-                    "bom_dia_previa/fim_do_dia_previa · google_status · lembrete_* · pesquisar_produtos · web_pesquisar/web_ler · "
+                    "bom_dia_previa/fim_do_dia_previa · google_status/aprovacoes · lembrete_* · pesquisar_produtos · web_pesquisar/web_ler · "
                     "x_perfil/x_post/x_buscar · esporte_onde_assistir/placar/time/liga/classificacao/nfl/favoritos · historico_grupo · sie · "
                     "carreira_status/resumo/pendentes/aprovar/rejeitar/cv_ok/confirmar/responder/tentar/cancelar/parar/religar/comentar/"
                     "sugestoes/documentos/vagas_salvas")
         return f"Consulta '{consulta}' não reconhecida. Use 'ajuda'."
+    except gws_mcp.AprovacaoPendente as exc:
+        return f"⏳ {exc.resumo}"
+    except gws_mcp.Negado as exc:
+        return (f"🚫 Não feito: o Paulo recusou no pedido de aprovação do Google (ou uma política bloqueou): {exc}. "
+                "Não tente de novo nem por outro caminho, a menos que ele peça de novo.")
     except Exception as exc:
         logger.error("[lolo] erro em %s: %s", consulta, exc, exc_info=True)
         return f"Erro ao processar '{consulta}': {exc}"
@@ -619,6 +637,8 @@ def _carreira(c: str, args: Dict[str, Any]) -> str:
             return carreira.cv_ok(ids)
         if c == "carreira_confirmar":
             return carreira.confirmar_envio(ids)
+        if c == "carreira_pergunta_viva":
+            return carreira.responder_pergunta(args.get("question_id"), ids, str(args.get("texto") or args.get("resposta") or ""))
         if c == "carreira_responder":
             return carreira.responder(ids, args.get("respostas") or args.get("texto"))
         if c == "carreira_tentar":
@@ -637,7 +657,7 @@ def _carreira(c: str, args: Dict[str, Any]) -> str:
         if c == "carreira_revisar":
             return carreira.revisar(ids, str(args.get("texto") or args.get("sugestao") or ""), str(args.get("angulo") or ""))
         if c == "carreira_comentar_varios":
-            return carreira.comentar_links(list(args.get("urls") or []), str(args.get("sugestao") or ""))
+            return carreira.comentar_links(_lista(args.get("urls")), str(args.get("sugestao") or ""))
         if c == "carreira_fora_da_lista":
             return carreira.fora_da_lista(args.get("total"))
         if c == "carreira_fila":
