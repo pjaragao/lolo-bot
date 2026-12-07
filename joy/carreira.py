@@ -190,6 +190,7 @@ def ref_pendente(texto: str) -> Optional[Dict[str, Any]]:
 
 
 RASCUNHO_CITADO = re.compile(r"(?:Rascunho|Revisado) #(\d+)")
+PERGUNTA_CITADA = re.compile(r"Pergunta da vaga .*?\(#(\d+)\):")
 AVISO_CITADO = re.compile(r"(?P<tipo>Precisa de você|Pronto para enviar|CV para revisar|O revisor não aprovou o CV)\*?\s*#(?P<id>\d+)")
 _AVISO_TIPO = {"Precisa de você": "needs_user", "Pronto para enviar": "awaiting_confirm",
                "CV para revisar": "review_docs", "O revisor não aprovou o CV": "review_docs"}
@@ -238,6 +239,9 @@ def fora_da_lista(total: Any) -> str:
 
 def _citado_ref(citado: str) -> Optional[Dict[str, Any]]:
     """Old messages, with the number in the text."""
+    viva = PERGUNTA_CITADA.search(citado or "")
+    if viva:
+        return {"tipo": "live_question", "ids": [int(viva.group(1))], "question_id": None}
     alvo = RASCUNHO_CITADO.search(citado or "")
     if alvo:
         return {"tipo": "rascunho", "ids": [int(alvo.group(1))]}
@@ -254,6 +258,8 @@ def _resposta(texto: str, ref: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, 
         return None
     curto, tipo = _curto(texto), ref.get("tipo")
     um = str(ids[0])
+    if tipo == "live_question":   # any reply is the answer (even "não": it may be the right one)
+        return ("carreira_pergunta_viva", {"question_id": ref.get("question_id"), "ids": um, "texto": texto.strip()})
     if tipo == "rascunho":   # ok / no / a kind of comment / your own text / anything else is a request for the AI
         m = _OK.match(curto)
         if m:
@@ -532,6 +538,31 @@ def responder(ids: Any, respostas: Any) -> str:
     return f"✅ #{i}: {len(itens)} resposta(s) salva(s); a ação voltou para a fila." + _aviso_modo()
 
 
+def responder_pergunta(question_id: Any = None, ids: Any = None, texto: str = "") -> str:
+    """A live question from the apply agent (it is waiting with the form open). Without the question's id: the only open
+    question (of that #id, if given)."""
+    texto = (texto or "").strip()
+    if not texto:
+        return "Qual é a resposta?"
+    qid = int(question_id) if str(question_id or "").isdigit() else None
+    if qid is None:
+        abertas = _api("GET", "/automation/bot/live-questions").get("items") or []
+        i = _um(ids) if ids else None
+        if i is not None:
+            abertas = [q for q in abertas if int(q["action_id"]) == i]
+        if len(abertas) != 1:
+            if not abertas:
+                return "Não há pergunta de vaga esperando resposta agora."
+            linhas = "\n".join(f"• #{q['action_id']} {q.get('title') or ''}: {q['question']}" for q in abertas[:8])
+            return f"Há {len(abertas)} perguntas esperando; responda citando a mensagem da pergunta:\n{linhas}"
+        qid = int(abertas[0]["id"])
+    try:
+        q = _api("POST", f"/automation/bot/live-questions/{qid}/answer", {"answer": texto[:3000]})
+    except Erro as exc:
+        return f"Não consegui passar a resposta: {_motivo(exc)}"
+    return f"✅ Resposta passada para a vaga #{q.get('action_id')}: o formulário continua. Ficou salva para as próximas."
+
+
 def tentar_de_novo(ids: Any) -> str:
     i = _um(ids)
     if i is None:
@@ -682,6 +713,8 @@ def _ref_aviso(d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """What a reply to this notice is about (CareerOps says it in data.reply)."""
     if d.get("reply") == "list" and d.get("ids"):
         return {"tipo": "list", "ids": d["ids"]}
+    if d.get("reply") == "live_question" and d.get("question_id"):
+        return {"tipo": "live_question", "ids": [d.get("action_id") or 0], "question_id": d["question_id"]}
     if d.get("reply") and d.get("action_id"):
         return {"tipo": d["reply"], "ids": [d["action_id"]], "error_code": d.get("error_code")}
     return None
@@ -814,3 +847,77 @@ def _arquivar(lote: List[Dict[str, Any]], message_ids: List[str]) -> int:
     if feitos:
         _api("POST", "/automation/email/archived", {"message_ids": feitos})
     return len(feitos)
+
+
+# --------------------------------------------------------------------------- cron: CVs das vagas no Google Drive
+CV_PASTA = "CVs enviados (portfólio)"
+CV_POR_RODADA = 8
+
+
+def _pdf_do_cv(job_id: int) -> Tuple[bytes, str]:
+    """O PDF do CV da vaga, gerado pelo CareerOps, e o hash do texto que o originou."""
+    cfg = _cfg()
+    req = urllib.request.Request(f"{cfg['CAREEROPS_API_URL']}/automation/bot/portfolio/cv/{int(job_id)}",
+                                 headers={"X-CareerOps-Token": cfg["CAREEROPS_BOT_TOKEN"]})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read(), r.headers.get("X-CV-Hash", "")
+
+
+def _pasta_dos_cvs() -> str:
+    import drive
+    est = _estado()
+    if est.get("cv_pasta_id"):
+        return est["cv_pasta_id"]
+    achada = [f for f in drive.buscar(CV_PASTA, 5) if f.get("mimeType") == drive.GDOC + "folder"]
+    pasta = achada[0] if achada else drive.criar_pasta(CV_PASTA)
+    est["cv_pasta_id"] = pasta["id"]
+    _salvar_estado(est)
+    return pasta["id"]
+
+
+def cvs_drive_tick() -> str:
+    """Põe no Google Drive o PDF do CV de cada vaga que tem o link do portfólio (novo ou alterado) e conta ao CareerOps
+    onde ele está. O portfólio só redireciona para o arquivo (e conta o download): a Vercel não guarda mais os PDFs.
+    Silencioso quando tudo certo: o que este script imprime vai para o WhatsApp."""
+    import drive
+    try:
+        fila = _api("GET", f"/automation/bot/portfolio/cv-queue?limit={CV_POR_RODADA}").get("items") or []
+    except Erro:
+        return ""   # CareerOps fora do ar: tenta na próxima rodada
+    if not fila:
+        return ""
+    feitos, falhas = 0, []
+    try:
+        pasta = _pasta_dos_cvs()
+        for item in fila:
+            try:
+                pdf, digest = _pdf_do_cv(item["id"])
+                if not pdf.startswith(b"%PDF-") or len(digest) != 64:
+                    raise Erro("CV sem PDF válido")
+                fid = item.get("drive_id")
+                if fid:
+                    try:
+                        drive.atualizar_arquivo(fid, pdf, "application/pdf")   # mesmo link, nova versão
+                    except RuntimeError:
+                        fid = None   # o arquivo sumiu do Drive: sobe de novo
+                if not fid:
+                    novo = drive.enviar_arquivo(item["name"], pdf, "application/pdf", pasta=pasta)
+                    fid = novo["id"]
+                    google._api("POST", f"{drive.FILES}/{fid}/permissions?supportsAllDrives=true", {"role": "reader", "type": "anyone"})
+                _api("POST", f"/automation/bot/portfolio/cv/{int(item['id'])}/done", {"drive_id": fid, "hash": digest})
+                feitos += 1
+            except google.AcessoExpirado:
+                raise
+            except Exception as exc:   # um CV com problema não trava os outros
+                falhas.append(f"#{item.get('id')}: {str(exc)[:80]}")
+    except google.AcessoExpirado:
+        return ""   # google.py já avisou a reconexão no WhatsApp
+    except Exception as exc:
+        falhas.append(str(exc)[:120])
+    est = _estado()
+    agora = datetime.datetime.now().timestamp()
+    if falhas and agora - est.get("cv_falha_avisada", 0) > 6 * 3600:   # no máximo um aviso a cada 6 h
+        est["cv_falha_avisada"] = agora
+        _salvar_estado(est)
+        return "⚠️ CVs no Drive: " + "; ".join(falhas[:3])
+    return ""

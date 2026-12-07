@@ -64,4 +64,21 @@ res_id = sistemas.ideia_salvar("Teste Ideia", "https://example.com", "Resumo X",
 assert "Ideia salva" in res_id
 assert "Teste Ideia" in sistemas.ideias_listar()
 
+# Issue #1: convidados em texto ("a@x.com, b@y.com") não pode virar lista de caracteres
+assert core._lista("ana@x.com, bo@y.com") == ["ana@x.com", "bo@y.com"]
+assert core._lista("ana@x.com;bo@y.com bia@z.com") == ["ana@x.com", "bo@y.com", "bia@z.com"]
+assert core._lista(["ana@x.com", " ", "bo@y.com "]) == ["ana@x.com", "bo@y.com"]
+assert core._lista(None) == [] and core._lista("") == []
+_capt = {}
+_orig = google.criar_evento
+google.criar_evento = lambda *a, **k: _capt.update(conv=a[6]) or {
+    "agenda": "pessoal", "titulo": a[0], "inicio": google.parse_dt("2026-12-10T10:00"),
+    "fim": google.parse_dt("2026-12-10T11:00"), "id": "x"}
+try:
+    core.run_query("evento_criar", {"titulo": "Reunião obra", "inicio": "2026-12-10T10:00",
+                                    "convidados": "ana@x.com, bo@y.com", "com_luisa": False})
+finally:
+    google.criar_evento = _orig
+assert _capt["conv"] == ["ana@x.com", "bo@y.com"], _capt
+
 print("OK — lolo_core")

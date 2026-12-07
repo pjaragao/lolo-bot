@@ -68,6 +68,15 @@ def _ocr(data: bytes, mime: str) -> str:
 def ler(fid: str, max_chars: int = 8000) -> Dict[str, Any]:
     meta = google._api("GET", f"{FILES}/{fid}", params={"fields": "id,name,mimeType,size,modifiedTime,webViewLink",
                                                          "supportsAllDrives": "true"})
+    import gws_mcp
+    if gws_mcp.INTERATIVO:   # o MCP do Drive extrai o texto no servidor (Docs, planilhas, PDF...); falhou: caminho de sempre
+        try:
+            out = gws_mcp.chamar("drive", "read_file_content", {"fileId": fid}, contexto=f"Ler o arquivo {meta.get('name', fid)}")
+            texto = (out.get("fileContent") or "") if isinstance(out, dict) else str(out or "")
+            if texto.strip():
+                return {**_fmt(meta), "texto": texto[:max_chars] + ("…" if len(texto) > max_chars else ""), "lido": True}
+        except (gws_mcp.Indisponivel, gws_mcp.ErroFerramenta):
+            pass
     mime, size = meta["mimeType"], int(meta.get("size") or 0)
     if mime in EXPORT:
         texto = _download(fid, EXPORT[mime]).decode("utf-8", "replace")

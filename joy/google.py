@@ -3,9 +3,11 @@ fila local (locais.json) e são enviados sozinhos quando a conexão existir."""
 import concurrent.futures
 import datetime
 import fcntl
+import functools
 import json
 import os
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -189,6 +191,11 @@ def reconectar(endereco: str) -> str:
 
 
 def _api(method: str, url: str, body: Any = None, params: Optional[Dict[str, Any]] = None) -> Any:
+    import gws_mcp   # MCP do Google Workspace primeiro (pedidos do Paulo); sem equivalente/serviço fora: REST abaixo
+    try:
+        return gws_mcp.via_mcp(method, url, body, params)
+    except gws_mcp.Indisponivel:
+        pass
     if params:
         url += "?" + urllib.parse.urlencode(params, doseq=True)
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method,
@@ -563,19 +570,106 @@ def _due(data: str) -> str:
     return parse_dt(data).date().isoformat() + "T00:00:00.000Z"
 
 
-def listar_listas() -> List[Dict[str, str]]:
+# Tarefas pelo MCP do Google Tasks (tasksmcp.googleapis.com) nos pedidos do Paulo (gws_mcp.INTERATIVO); o cron segue na REST.
+# Os IDs do MCP (listas "~default", "mU503SZ...", tarefas) NÃO valem na REST e vice-versa: o modo é decidido uma vez por
+# chamada pública (decorador _tarefas) e tudo dentro dela usa o mesmo lado. Se o MCP cair no meio, a chamada inteira é
+# refeita pela REST (nada de ID de um lado ir para o outro). Listas casam entre os dois lados pelo título.
+_modo = threading.local()
+
+
+def _mcp() -> bool:
+    return bool(getattr(_modo, "mcp", None))
+
+
+def _tarefas(fn):
+    @functools.wraps(fn)
+    def wrap(*a, **k):
+        if getattr(_modo, "mcp", None) is not None:      # chamada aninhada: segue o modo já escolhido
+            return fn(*a, **k)
+        import gws_mcp
+        try:
+            if gws_mcp.INTERATIVO and gws_mcp.ativo("tasks"):
+                _modo.mcp = True
+                try:
+                    return fn(*a, **k)
+                except gws_mcp.Indisponivel:
+                    pass                                   # MCP fora (já marcado em gws_mcp): refaz tudo pela REST
+            _modo.mcp = False
+            return fn(*a, **k)
+        finally:
+            _modo.mcp = None
+    return wrap
+
+
+def _tm(ferramenta: str, args: Dict[str, Any], contexto: str = "") -> Any:
+    import gws_mcp
+    out = gws_mcp.chamar("tasks", ferramenta, args, contexto=contexto)
+    return out if isinstance(out, dict) else {}
+
+
+def _reraise_indisp(exc: Exception) -> None:
+    """Dentro de `except RuntimeError`: Indisponivel (também RuntimeError) não é erro do pedido, sobe para o _tarefas."""
+    import gws_mcp
+    if isinstance(exc, gws_mcp.Indisponivel):
+        raise exc
+
+
+def _dia_local(iso: str) -> str:
+    try:
+        return datetime.datetime.fromisoformat((iso or "").replace("Z", "+00:00")).astimezone(TZ).date().isoformat()
+    except ValueError:
+        return (iso or "")[:10]
+
+
+def _m_tarefa(t: Dict[str, Any], lnome: str) -> Dict[str, Any]:
+    """Tarefa do MCP -> formato do Lolo. O MCP não diz quando foi concluída: usa a última alteração (dia local)."""
+    feita = bool(t.get("completed"))
+    return {"id": t["id"], "titulo": t.get("title", ""), "data": t.get("scheduledDate") or t.get("deadlineDate") or None,
+            "feita": feita, "concluida_em": _dia_local(t.get("lastModified", "")) if feita else "",
+            "notas": t.get("description", ""), "lista": lnome, "lista_id": t.get("taskListId", ""), "pendente": False}
+
+
+def _m_listar(lid: Optional[str], incluir_concluidas: bool) -> List[Dict[str, Any]]:
+    filtro: Dict[str, Any] = {"state": "ALL" if incluir_concluidas else "UNCOMPLETED"}
+    if lid:
+        filtro["taskListId"] = lid
+    args: Dict[str, Any] = {"filter": filtro, "pageSize": 100}
+    itens: List[Dict[str, Any]] = []
+    for _ in range(20):
+        out = _tm("list_tasks", args)
+        itens += [t for t in out.get("tasks") or [] if not t.get("deleted")]
+        if not out.get("nextPageToken"):
+            break
+        args["pageToken"] = out["nextPageToken"]
+    return itens
+
+
+def _rest_listas() -> List[Dict[str, Any]]:
     r = _api("GET", f"{TASKS_API}/users/@me/lists", params={"maxResults": 100})
     padrao = _api("GET", f"{TASKS_API}/users/@me/lists/@default").get("id")
     return [{"id": x["id"], "titulo": x.get("title", ""), "padrao": x["id"] == padrao} for x in r.get("items", [])]
 
 
+@_tarefas
+def listar_listas() -> List[Dict[str, Any]]:
+    if not _mcp():
+        return _rest_listas()
+    r = _tm("list_task_lists", {"pageSize": 100})
+    return [{"id": x["id"], "titulo": x.get("title", ""), "padrao": x["id"] == "~default"} for x in r.get("taskLists") or []]
+
+
+def _padrao_id() -> str:
+    return "~default" if _mcp() else "@default"
+
+
+@_tarefas
 def resolve_lista(lista: Optional[str]) -> Tuple[str, str]:
     """Nome (parcial, sem acento) ou id da lista → (id, título). Vazio = lista padrão."""
     alvo = (lista or "").strip()
     ls = listar_listas()
     if _sem_acento(alvo) in _PADRAO:
         p = next((x for x in ls if x["padrao"]), None)
-        return (p["id"], p["titulo"]) if p else ("@default", "padrão")
+        return (p["id"], p["titulo"]) if p else (_padrao_id(), "padrão")
     for x in ls:
         if x["id"] == alvo:
             return x["id"], x["titulo"]
@@ -589,36 +683,68 @@ def resolve_lista(lista: Optional[str]) -> Tuple[str, str]:
     raise RuntimeError(f"Lista '{alvo}' não existe no Google Tasks. Listas: {nomes}. Para criar, use 'lista_criar'.")
 
 
-def criar_lista(titulo: str) -> Dict[str, str]:
+def _mcp_id_por_titulo(titulo: str) -> str:
+    """Depois de criar/renomear pela REST: o id da lista no MCP, achado pelo título (espera a propagação um pouco)."""
+    for espera in (0, 1, 2, 4):
+        time.sleep(espera)
+        for x in listar_listas():
+            if _sem_acento(x["titulo"]) == _sem_acento(titulo):
+                return x["id"]
+    raise RuntimeError(f"A lista '{titulo}' foi gravada no Google Tasks, mas ainda não aparece; tente de novo em instantes.")
+
+
+@_tarefas
+def criar_lista(titulo: str) -> Dict[str, Any]:
     titulo = (titulo or "").strip()
     if not titulo:
         raise RuntimeError("Informe o nome da lista.")
     for x in listar_listas():
         if _sem_acento(x["titulo"]) == _sem_acento(titulo):
             return {"id": x["id"], "titulo": x["titulo"], "ja_existia": True}
-    r = _api("POST", f"{TASKS_API}/users/@me/lists", {"title": titulo})
-    return {"id": r["id"], "titulo": r.get("title", titulo), "ja_existia": False}
+    r = _api("POST", f"{TASKS_API}/users/@me/lists", {"title": titulo})      # o MCP não cria lista: REST
+    lid = _mcp_id_por_titulo(r.get("title", titulo)) if _mcp() else r["id"]
+    return {"id": lid, "titulo": r.get("title", titulo), "ja_existia": False}
 
 
-def renomear_lista(lista: str, novo_titulo: str) -> Dict[str, str]:
+@_tarefas
+def renomear_lista(lista: str, novo_titulo: str) -> Dict[str, Any]:
     if not (novo_titulo or "").strip():
         raise RuntimeError("Informe o novo nome da lista.")
-    lid, _ = resolve_lista(lista)
+    lid, lnome = resolve_lista(lista)
+    if _mcp():   # o MCP não renomeia: acha a mesma lista na REST pelo título, renomeia lá e volta ao id do MCP
+        rest = [x for x in _rest_listas() if (x["padrao"] if lid == "~default" else _sem_acento(x["titulo"]) == _sem_acento(lnome))]
+        if len(rest) != 1:
+            raise RuntimeError(f"Não consegui achar a lista '{lnome}' para renomear ({len(rest)} com esse nome).")
+        lid = rest[0]["id"]
     r = _api("PATCH", f"{TASKS_API}/users/@me/lists/{urllib.parse.quote(lid, safe='')}", {"title": novo_titulo.strip()})
-    return {"id": r["id"], "titulo": r.get("title", novo_titulo)}
+    titulo = r.get("title", novo_titulo.strip())
+    return {"id": _mcp_id_por_titulo(titulo) if _mcp() else r["id"], "titulo": titulo}
+
+
+@_tarefas
+def _criar_remota(titulo: str, notas: str, data: Optional[str], lista: Optional[str]) -> Dict[str, Any]:
+    lid, lnome = resolve_lista(lista)          # lista inexistente é erro do pedido: não vai para a fila local
+    if _mcp():
+        args: Dict[str, Any] = {"title": titulo, "description": notas or None, "taskListId": lid}
+        if data:
+            args["scheduledDate"], args["timeZone"] = parse_dt(data).date().isoformat(), str(TZ)
+        t = _tm("create_task", args, contexto=f"Criar tarefa: {titulo}")
+    else:
+        body: Dict[str, Any] = {"title": titulo, "notes": notas}
+        if data:
+            body["due"] = _due(data)
+        t = _api("POST", _tasks_url(lid), body)
+    return {"id": t["id"], "titulo": titulo, "data": data, "lista": lnome, "pendente": False}
 
 
 def criar_tarefa(titulo: str, notas: str = "", data: Optional[str] = None, lista: Optional[str] = None) -> Dict[str, Any]:
     erro = ""
     if conectado():
-        lid, lnome = resolve_lista(lista)          # lista inexistente é erro do pedido: não vai para a fila local
         try:
-            body: Dict[str, Any] = {"title": titulo, "notes": notas}
-            if data:
-                body["due"] = _due(data)
-            t = _api("POST", _tasks_url(lid), body)
-            return {"id": t["id"], "titulo": titulo, "data": data, "lista": lnome, "pendente": False}
+            return _criar_remota(titulo, notas, data, lista)
         except RuntimeError as exc:
+            if str(exc).startswith(("Lista '", "Mais de uma lista")):   # erro do pedido: não vai para a fila local
+                raise
             erro = str(exc)[:120]
     lid = "local-" + uuid.uuid4().hex[:8]
     _local_add("tarefas", {"id": lid, "titulo": titulo, "notas": notas, "data": data, "feita": False, "erro": erro,
@@ -627,6 +753,8 @@ def criar_tarefa(titulo: str, notas: str = "", data: Optional[str] = None, lista
 
 
 def _tarefas_da_lista(lid: str, lnome: str, incluir_concluidas: bool) -> List[Dict[str, Any]]:
+    if _mcp():
+        return [_m_tarefa(t, lnome) for t in _m_listar(lid, incluir_concluidas)]
     data = _api("GET", _tasks_url(lid), params={"showCompleted": str(incluir_concluidas).lower(),
                                                  "showHidden": str(incluir_concluidas).lower(), "maxResults": 100})
     return [{"id": t["id"], "titulo": t.get("title", ""), "data": (t.get("due") or "")[:10] or None,
@@ -635,22 +763,31 @@ def _tarefas_da_lista(lid: str, lnome: str, incluir_concluidas: bool) -> List[Di
             for t in data.get("items", [])]
 
 
+@_tarefas
+def _listar_remotas(incluir_concluidas: bool, lista: Optional[str], todas: bool) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if todas:
+        ls = listar_listas()
+        if _mcp():   # uma busca só cobre todas as listas
+            nomes = {x["id"]: x["titulo"] for x in ls}
+            return [_m_tarefa(t, nomes.get(t.get("taskListId", ""), "")) for t in _m_listar(None, incluir_concluidas)]
+        for x in ls:
+            out += _tarefas_da_lista(x["id"], x["titulo"], incluir_concluidas)
+    elif lista:
+        lid, lnome = resolve_lista(lista)
+        out += _tarefas_da_lista(lid, lnome, incluir_concluidas)
+    else:
+        try:
+            out += _tarefas_da_lista(_padrao_id(), "", incluir_concluidas)
+        except RuntimeError as exc:
+            _reraise_indisp(exc)
+    return out
+
+
 def listar_tarefas(incluir_concluidas: bool = False, lista: Optional[str] = None) -> List[Dict[str, Any]]:
     """Sem lista = só a lista padrão (é o que o bom dia/fim do dia mostram); lista='todas' percorre todas."""
-    out: List[Dict[str, Any]] = []
     todas = _sem_acento(lista or "") in _TODAS
-    if conectado():
-        if todas:
-            for x in listar_listas():
-                out += _tarefas_da_lista(x["id"], x["titulo"], incluir_concluidas)
-        elif lista:
-            lid, lnome = resolve_lista(lista)
-            out += _tarefas_da_lista(lid, lnome, incluir_concluidas)
-        else:
-            try:
-                out += _tarefas_da_lista("@default", "", incluir_concluidas)
-            except RuntimeError:
-                pass
+    out = _listar_remotas(incluir_concluidas, lista, todas) if conectado() else []
     for t in _load()["tarefas"]:
         if (todas or _sem_acento(t.get("lista", "")) == _sem_acento(lista or "")) and (incluir_concluidas or not t.get("feita")):
             out.append({"id": t["id"], "titulo": t["titulo"], "data": t.get("data"), "feita": t.get("feita", False),
@@ -661,12 +798,29 @@ def listar_tarefas(incluir_concluidas: bool = False, lista: Optional[str] = None
 
 def _achar_tarefa(tid: str, busca_low: str, lista: Optional[str] = None,
                   incluir_concluidas: bool = False) -> Tuple[str, Dict[str, Any]]:
-    """Acha a tarefa pelo id ou por parte do título; sem lista, procura em todas (a padrão primeiro)."""
+    """Acha a tarefa pelo id ou por parte do título; sem lista, procura em todas (a padrão primeiro).
+    No MCP devolve a tarefa no formato do MCP (title/description/scheduledDate...); na REST, no da REST."""
     if lista:
         listas = [resolve_lista(lista)[0]]
     else:
         ls = listar_listas()
-        listas = [x["id"] for x in sorted(ls, key=lambda x: not x["padrao"])] or ["@default"]
+        listas = [x["id"] for x in sorted(ls, key=lambda x: not x["padrao"])] or [_padrao_id()]
+    if _mcp():
+        if tid:
+            try:
+                t = _tm("get_task", {"taskId": tid})
+                if t.get("id") and not t.get("deleted") and (not lista or t.get("taskListId") in listas):
+                    return t.get("taskListId", ""), t
+            except RuntimeError as exc:
+                _reraise_indisp(exc)
+            busca_low = busca_low or tid.lower()
+        if busca_low:
+            todas = _m_listar(listas[0] if lista else None, incluir_concluidas)
+            ordem = {lid: i for i, lid in enumerate(listas)}
+            for t in sorted(todas, key=lambda t: ordem.get(t.get("taskListId", ""), len(ordem))):
+                if busca_low in (t.get("title") or "").lower():
+                    return t.get("taskListId", ""), t
+        raise RuntimeError(f"Tarefa '{tid or busca_low}' não encontrada no Google Tasks.")
     if tid:
         for lid in listas:
             try:
@@ -680,6 +834,28 @@ def _achar_tarefa(tid: str, busca_low: str, lista: Optional[str] = None,
                 if busca_low in (t.get("titulo") or "").lower():
                     return lid, _api("GET", f"{_tasks_url(lid)}/{t['id']}")
     raise RuntimeError(f"Tarefa '{tid or busca_low}' não encontrada no Google Tasks.")
+
+
+@_tarefas
+def _editar_remota(tid: str, busca_low: str, titulo: Optional[str], notas: Optional[str], data: Optional[str],
+                   lista: Optional[str]) -> Dict[str, Any]:
+    lid, target = _achar_tarefa(tid, busca_low, lista)
+    if _mcp():
+        args: Dict[str, Any] = {"taskId": target["id"], "title": titulo or None, "description": notas}
+        if data:
+            args["scheduledDate"], args["timeZone"] = parse_dt(data).date().isoformat(), str(TZ)
+        res = _tm("update_task", args, contexto=f"Alterar tarefa: {target.get('title', '')}")
+        t = _m_tarefa(res if res.get("id") else {**target, **{k: v for k, v in args.items() if v is not None}}, "")
+        return {"id": t["id"], "titulo": t["titulo"], "notas": t["notas"], "data": t["data"]}
+    if titulo:
+        target["title"] = titulo
+    if notas is not None:
+        target["notes"] = notas
+    if data:
+        target["due"] = _due(data)
+    res = _api("PATCH", f"{_tasks_url(lid)}/{target['id']}", target)
+    return {"id": res["id"], "titulo": res.get("title", ""), "notas": res.get("notes", ""),
+            "data": (res.get("due") or "")[:10] or None}
 
 
 @_locked
@@ -701,16 +877,16 @@ def editar_tarefa(tid: str = "", busca: str = "", titulo: Optional[str] = None, 
                 return t
         if tid.startswith("local-"):
             raise RuntimeError(f"Tarefa local '{tid}' não encontrada.")
+    return _editar_remota(tid, busca_low, titulo, notas, data, lista)
+
+
+@_tarefas
+def _concluir_remota(tid: str, busca_low: str, lista: Optional[str]) -> None:
     lid, target = _achar_tarefa(tid, busca_low, lista)
-    if titulo:
-        target["title"] = titulo
-    if notas is not None:
-        target["notes"] = notas
-    if data:
-        target["due"] = _due(data)
-    res = _api("PATCH", f"{_tasks_url(lid)}/{target['id']}", target)
-    return {"id": res["id"], "titulo": res.get("title", ""), "notas": res.get("notes", ""),
-            "data": (res.get("due") or "")[:10] or None}
+    if _mcp():
+        _tm("complete_task", {"taskId": target["id"]}, contexto=f"Concluir tarefa: {target.get('title', '')}")
+    else:
+        _api("PATCH", f"{_tasks_url(lid)}/{target['id']}", {"status": "completed"})
 
 
 @_locked
@@ -726,19 +902,50 @@ def concluir_tarefa(tid: str = "", busca: str = "", lista: Optional[str] = None)
                 return "ok"
         if tid.startswith("local-"):
             return "ok"
-    lid, target = _achar_tarefa(tid, busca_low, lista)
-    _api("PATCH", f"{_tasks_url(lid)}/{target['id']}", {"status": "completed"})
+    _concluir_remota(tid, busca_low, lista)
     return "ok"
 
 
+def _m_mover(t: Dict[str, Any], did: str, dnome: str) -> Dict[str, Any]:
+    """O MCP não move tarefa: cria igual no destino e apaga a original (o apagar pode pedir aprovação do Paulo)."""
+    import gws_mcp
+    if t.get("recurrenceRule"):
+        raise RuntimeError("Tarefa recorrente não pode ser movida por aqui (perderia a série); mova pelo app do Google Tasks.")
+    titulo = t.get("title", "")
+    # repetição do mesmo pedido (ex.: depois de uma aprovação): a cópia já existe no destino, não cria outra
+    copia = next((x for x in _m_listar(did, True) if x.get("title") == titulo
+                  and (x.get("description") or "") == (t.get("description") or "")), None)
+    if not copia:
+        args = {k: t.get(k) or None for k in ("title", "description", "scheduledDate", "scheduledTime", "deadlineDate")}
+        if args["scheduledDate"] or args["deadlineDate"]:
+            args["timeZone"] = t.get("timeZone") or str(TZ)
+        copia = _tm("create_task", {**args, "taskListId": did}, contexto=f"Mover tarefa para {dnome}: {titulo}")
+        if t.get("completed"):
+            _tm("complete_task", {"taskId": copia["id"]})
+    out = {"id": copia["id"], "titulo": titulo, "lista": dnome, "ja_estava": False}
+    try:
+        _tm("delete_task", {"taskId": t["id"]}, contexto=f"Apagar da lista de origem (movida para {dnome}): {titulo}")
+    except gws_mcp.AprovacaoPendente as exc:
+        out["aviso"] = (f"a cópia já está em {dnome}; apagar a original da lista de origem aguarda a aprovação "
+                        f"{exc.codigo} no WhatsApp (não repita o pedido)")
+    except gws_mcp.Negado:
+        out["aviso"] = f"a cópia está em {dnome}, mas apagar a original foi recusado: ela ficou nas duas listas"
+    except gws_mcp.Indisponivel as exc:   # a cópia já foi criada: não refaz pela REST (criaria outra)
+        out["aviso"] = f"a cópia está em {dnome}, mas não consegui apagar a original agora ({str(exc)[:80]})"
+    return out
+
+
+@_tarefas
 def mover_tarefa(tid: str = "", busca: str = "", destino: str = "", origem: Optional[str] = None) -> Dict[str, Any]:
-    """Move a tarefa para outra lista (tasks.move com destinationTasklist; se a API recusar, recria e apaga a original)."""
+    """Move a tarefa para outra lista (REST: tasks.move; MCP: cria no destino e apaga a original)."""
     if not (destino or "").strip():
         raise RuntimeError("Informe a lista de destino.")
     did, dnome = resolve_lista(destino)
     lid, t = _achar_tarefa((tid or "").strip(), (busca or "").strip().lower(), origem, incluir_concluidas=True)
     if lid == did:
         return {"id": t["id"], "titulo": t.get("title", ""), "lista": dnome, "ja_estava": True}
+    if _mcp():
+        return _m_mover(t, did, dnome)
     try:
         res = _api("POST", f"{_tasks_url(lid)}/{t['id']}/move", {}, {"destinationTasklist": did})
     except RuntimeError:
@@ -764,14 +971,14 @@ def sincronizar() -> str:
             ok_e += 1
         except RuntimeError:
             rest_e.append(e)
+    import gws_mcp
     for t in d["tarefas"]:
         if t.get("feita"):
             continue
         try:
-            body: Dict[str, Any] = {"title": t["titulo"], "notes": t.get("notas", "")}
-            if t.get("data"):
-                body["due"] = _due(t["data"])
-            _api("POST", _tasks_url(resolve_lista(t.get("lista"))[0]), body)
+            _criar_remota(t["titulo"], t.get("notas", ""), t.get("data"), t.get("lista"))
+            ok_t += 1
+        except gws_mcp.AprovacaoPendente:   # será criada quando o Paulo aprovar: sai da fila (senão duplicaria)
             ok_t += 1
         except RuntimeError:
             rest_t.append(t)

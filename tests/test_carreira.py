@@ -261,3 +261,16 @@ assert core.run_query("carreira_status", {}).startswith("⚠️ CareerOps fora d
 assert carreira.avisos_tick().startswith("carreira: CareerOps fora do ar")
 
 print("OK — carreira")
+
+
+def test_a_reply_to_a_live_question_is_its_answer():
+    """2026-11-16: the apply agent asks on WhatsApp and waits; any reply quoting the question is the answer, even 'não'."""
+    ref = carreira._ref_aviso({"reply": "live_question", "action_id": 77, "question_id": 5})
+    assert ref == {"tipo": "live_question", "ids": [77], "question_id": 5}
+    assert carreira.comando("Não", "", ref) == ("carreira_pergunta_viva", {"question_id": 5, "ids": "77", "texto": "Não"})
+    assert carreira.comando("B2, intermediário", "", ref)[1]["texto"] == "B2, intermediário"
+    citado = "❓ Pergunta da vaga Data Engineer (#77):\nGerman level?"
+    assert carreira.comando("Nenhum", citado, None) == ("carreira_pergunta_viva", {"question_id": None, "ids": "77", "texto": "Nenhum"})
+
+test_a_reply_to_a_live_question_is_its_answer()
+print("OK — pergunta viva")

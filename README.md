@@ -34,6 +34,7 @@ contract, or move forward my job-search pipeline.
 |---|---|---|
 | 📅 **Calendar** | Natural-language events across 5 color-coded calendars (personal, family, work, business, travel), conflict check, recurrence, reminders, invite rules per calendar | `agenda.py`, `google.py`, `pessoas.py` |
 | ✅ **Tasks and lists** | Google Tasks with lists, due dates, local queue when Google is not connected | `google.py` |
+| 🔌 **Google Workspace MCP** | User-initiated Calendar, Tasks, Drive and Gmail actions go through Google's official MCP servers, with REST as fallback; sensitive actions need the owner's approval, sent as a WhatsApp card with a short code (the model can never approve) | `gws_mcp.py`, `google.py` |
 | ✉️ **Email** | Read, search, draft, reply, attach, send, where **sending requires explicit confirmation** | `gmail.py` |
 | 📂 **Drive, Docs, Sheets** | Search, read (with OCR for PDFs/images), create folders, save text, rename, move, trash | `drive.py`, `documentos.py` |
 | 📄 **Contracts** | Simple or full contract drafts from a **fixed clause library**; the LLM only supplies data. CPF/CNPJ validation, revision and formatting | `contratos.py`, `contratos_clausulas.py` |
@@ -41,7 +42,7 @@ contract, or move forward my job-search pipeline.
 | ✈️ **Flights** | Live status from a public endpoint and **proactive WhatsApp alerts** when a monitored flight changes | `voos.py` |
 | 🏟️ **Sports** | Fixtures, scores, standings and where to watch in Brazil, only free keyless sources | `esporte.py` |
 | 🗺️ **Maps and weather** | Places/Routes lookups, Open-Meteo forecast (no key) | `maps.py`, `clima.py` |
-| 🔗 **Link reader** | Safely reads tweets, GitHub, YouTube, web pages and PDFs (**SSRF protection**) and cross-references them with a map of my own systems to suggest improvements | `links.py`, `xtwitter.py`, `sistemas.py` |
+| 🔗 **Link reader** | Safely reads tweets, GitHub, YouTube, web pages (via a local Firecrawl when available) and PDFs (**SSRF protection**) and cross-references them with a map of my own systems to suggest improvements | `links.py`, `firecrawl.py`, `xtwitter.py`, `sistemas.py` |
 | 🎨 **Media** | Image/meme generation sent back to the chat | `midia.py` |
 | ⏰ **Reminders** | One-off, daily, weekly, monthly via a once-a-minute cron | `lembretes.py` |
 | 🧠 **Model routing** | `auto` picks a fast/cheap model by default and escalates to stronger ones by task complexity or on request | `data/config.yaml` |
@@ -67,9 +68,9 @@ flowchart LR
 
 1. **Act, then confirm.** The agent never reports a result before the tool returns it. Failures are reported honestly.
 2. **Read the verb.** *Save/archive* ≠ *edit* ≠ *create new*; when unsure between edit and create it edits, and "undo" stops everything and offers to trash what it created by mistake.
-3. **Dangerous actions are gated.** Email is sent only after an explicit "send". Link fetching blocks private network ranges.
+3. **Dangerous actions are gated.** Email is sent only after an explicit "send". Google MCP approvals are answered by the owner on WhatsApp, never by the model. Link fetching blocks private network ranges.
 4. **LLM for language, code for facts.** Dates are resolved in code, contracts use a fixed clause library, validations (CPF/CNPJ) are deterministic.
-5. **Tested offline.** Eight test suites cover recurrence, reminders, relative dates, email, contracts, documents, flights and Google reconnect logic.
+5. **Tested offline.** Nine test suites cover recurrence, reminders, relative dates, email, contracts, documents, flights, Google reconnect logic and the Google Workspace MCP client.
 
 ## 📁 Layout
 

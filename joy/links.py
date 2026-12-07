@@ -15,6 +15,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List
 
+import firecrawl
+
 UA = "Mozilla/5.0 (X11; Linux x86_64) Lolo-LinkReader/1.0"
 MAX_BYTES = 2_500_000
 MAX_CHARS = 9000
@@ -232,14 +234,20 @@ def ler(url: str) -> Dict[str, Any]:
         elif host in ("youtube.com", "m.youtube.com", "youtu.be"):
             out.update(_youtube(url))
         else:
-            final, ctype, raw = _get(url)
-            out["url"] = final
-            if "pdf" in ctype.lower() and len(raw) < 10_000_000:
-                out.update({"tipo": "pdf", "texto": _ocr_pdf(raw)})
-            elif "json" in ctype.lower() or ctype.lower().startswith("text/plain"):
-                out["texto"] = raw.decode("utf-8", "replace")
-            else:
-                out.update(_limpar_html(raw.decode("utf-8", "replace")))
+            _seguro(url)   # o Firecrawl roda no host: o bloqueio de endereço interno vale antes de entregar a URL a ele
+            fc = {} if u.path.lower().endswith(".pdf") else firecrawl.scrape(url)
+            if fc:
+                out.update({"url": fc["url"], "titulo": fc["title"], "descricao": fc["description"], "texto": fc["markdown"],
+                            "meta": "firecrawl", "links_internos": []})
+            else:   # Firecrawl desligado/fora/vazio/bloqueado: caminho de sempre
+                final, ctype, raw = _get(url)
+                out["url"] = final
+                if "pdf" in ctype.lower() and len(raw) < 10_000_000:
+                    out.update({"tipo": "pdf", "texto": _ocr_pdf(raw)})
+                elif "json" in ctype.lower() or ctype.lower().startswith("text/plain"):
+                    out["texto"] = raw.decode("utf-8", "replace")
+                else:
+                    out.update(_limpar_html(raw.decode("utf-8", "replace")))
         out["texto"] = (out.get("texto") or "")[:MAX_CHARS]
     except Exception as exc:
         out["erro"] = f"{type(exc).__name__}: {str(exc)[:160]}"
